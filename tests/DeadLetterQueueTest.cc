@@ -21,6 +21,10 @@
 #include <pulsar/ConsumerConfiguration.h>
 #include <pulsar/DeadLetterPolicyBuilder.h>
 
+#include <chrono>
+#include <map>
+#include <thread>
+
 #include "HttpHelper.h"
 #include "PulsarFriend.h"
 #include "lib/ConsumerConfigurationImpl.h"
@@ -228,6 +232,81 @@ TEST_P(DeadLetterQueueTest, testSendDLQTriggerByAckTimeOutAndNeAck) {
     }
 
     ASSERT_EQ(ResultTimeout, deadLetterQueueConsumer.receive(msg, 200));
+}
+
+TEST(DeadLetterQueueTest, testAckedBatchMessageNotSentToDeadLetterTopicOnFinalRedeliveryRound) {
+    Client client(lookupUrl);
+
+    const std::string topic = "testAckedBatchMessageNotSentToDeadLetterTopicOnFinalRedeliveryRound-" +
+                              std::to_string(time(nullptr));
+    const std::string subName = "test-sub";
+    const std::string dlqTopic = topic + "-" + subName + "-DLQ";
+    constexpr int batchSize = 5;
+    constexpr int maxRedeliverCount = 2;
+
+    ConsumerConfiguration consumerConf;
+    consumerConf.setConsumerType(ConsumerShared);
+    consumerConf.setBatchIndexAckEnabled(true);
+    consumerConf.setDeadLetterPolicy(
+        DeadLetterPolicyBuilder().maxRedeliverCount(maxRedeliverCount).deadLetterTopic(dlqTopic).build());
+    PulsarFriend::setConsumerUnAckMessagesTimeoutMs(consumerConf, 300);
+
+    Consumer consumer;
+    ASSERT_EQ(ResultOk, client.subscribe(topic, subName, consumerConf, consumer));
+
+    ProducerConfiguration producerConf;
+    producerConf.setBatchingEnabled(true);
+    producerConf.setBatchingMaxMessages(batchSize);
+    producerConf.setBatchingMaxPublishDelayMs(10000);
+
+    Producer producer;
+    ASSERT_EQ(ResultOk, client.createProducer(topic, producerConf, producer));
+    for (int i = 0; i < batchSize; i++) {
+        producer.sendAsync(MessageBuilder().setContent("msg-" + std::to_string(i)).build(), nullptr);
+    }
+    ASSERT_EQ(ResultOk, producer.flush());
+
+    std::map<int, Message> firstRoundMessages;
+    for (int i = 0; i < batchSize; i++) {
+        Message msg;
+        ASSERT_EQ(ResultOk, consumer.receive(msg, 5000));
+        firstRoundMessages[msg.getMessageId().batchIndex()] = msg;
+    }
+    ASSERT_EQ(batchSize, firstRoundMessages.size());
+    ASSERT_EQ(1, firstRoundMessages.count(0));
+    ASSERT_EQ(1, firstRoundMessages.count(3));
+    ASSERT_EQ(1, firstRoundMessages.count(4));
+
+    ASSERT_EQ(ResultOk, consumer.acknowledge(firstRoundMessages[0]));
+    ASSERT_EQ(ResultOk, consumer.acknowledge(firstRoundMessages[3]));
+    ASSERT_EQ(ResultOk, consumer.acknowledge(firstRoundMessages[4]));
+
+    for (int round = 1; round <= maxRedeliverCount; round++) {
+        for (int i = 0; i < 2; i++) {
+            Message msg;
+            ASSERT_EQ(ResultOk, consumer.receive(msg, 10000));
+            ASSERT_TRUE(msg.getMessageId().batchIndex() == 1 || msg.getMessageId().batchIndex() == 2)
+                << "Unexpected batch index: " << msg.getMessageId().batchIndex();
+            ASSERT_EQ(round, msg.getRedeliveryCount());
+            if (round == maxRedeliverCount) {
+                ASSERT_EQ(ResultOk, consumer.acknowledge(msg));
+            }
+        }
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+
+    Consumer deadLetterQueueConsumer;
+    ConsumerConfiguration dlqConsumerConfig;
+    dlqConsumerConfig.setSubscriptionInitialPosition(InitialPositionEarliest);
+    ASSERT_EQ(ResultOk, client.subscribe(dlqTopic, "dlq-sub", dlqConsumerConfig, deadLetterQueueConsumer));
+
+    Message dlqMsg;
+    ASSERT_EQ(ResultTimeout, deadLetterQueueConsumer.receive(dlqMsg, 2000));
+
+    deadLetterQueueConsumer.close();
+    producer.close();
+    consumer.close();
 }
 
 TEST_P(DeadLetterQueueTest, testSendDLQTriggerByRedeliverUnacknowledgedMessages) {
