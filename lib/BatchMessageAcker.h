@@ -67,7 +67,22 @@ class BatchMessageAckerImpl : public BatchMessageAcker {
         }
     }
 
+    static BatchMessageAckerPtr create(int32_t batchSize, const BitSet& ackSet) {
+        if (batchSize > 0) {
+            return std::make_shared<BatchMessageAckerImpl>(batchSize, ackSet);
+        } else {
+            return std::make_shared<BatchMessageAcker>();
+        }
+    }
+
     BatchMessageAckerImpl(int32_t batchSize) : bitSet_(batchSize) { bitSet_.set(0, batchSize); }
+
+    BatchMessageAckerImpl(int32_t batchSize, const BitSet& ackSet) : bitSet_(ackSet) {
+        if (ackSet.isEmpty()) {
+            bitSet_ = BitSet(batchSize);
+            bitSet_.set(0, batchSize);
+        }
+    }
 
     bool ackIndividual(int32_t batchIndex) override {
         Lock lock{mutex_};
